@@ -35,7 +35,8 @@ dependencies = [
     "Pillow == 10.4.0",
 ]
 # NOTE: text is read from each PDF's own text layer where present (most converted
-# Office documents have one). OCR of scanned / image-only pages additionally needs
+# Office documents have one). OCR of scanned / image-only pages, and of the images
+# on a page that has text (a scan pasted into a Word document), additionally needs
 # the Tesseract binary on the worker, with the Danish (dan) and English (eng)
 # language data installed. Point at it with the TESSERACT_PATH env var, or have
 # `tesseract` on PATH. If Tesseract is missing, scanned pages are skipped with a

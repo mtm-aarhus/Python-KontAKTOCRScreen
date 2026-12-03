@@ -4,7 +4,8 @@ Queue-driven, one queue element per (PDF) document. For a single document it:
 
   1. downloads the PDF from KontAKT's local file store (GET .../content),
   2. extracts the text — the PDF's own text layer where present, Tesseract OCR
-     (Danish + English) for scanned / image-only pages,
+     (Danish + English) for scanned / image-only pages and for the images on a
+     page that has text (a scan or screenshot pasted into a Word document),
   3. scans the text for what the sag's screening rules ask for — the fixed
      patterns ticked on (CPR, telefon, e-mail, CVR, kontonummer, handling numbers
      split across a line break) plus the words and phrases on the relevant lists,
@@ -191,15 +192,15 @@ def _screen(orchestrator_connection, client, case_id, doc_id, dok_id, source_cas
         "ocr_skipped": ocr_skipped,
     }
     if ocr_skipped:
-        # Some image/scanned pages couldn't be OCR'd — screening is INCOMPLETE.
+        # Some scanned pages or images couldn't be OCR'd — screening is INCOMPLETE.
         # KontAKT shows this as a warning instead of a clean result so the
         # caseworker knows to check the document manually (and an admin knows to
         # install Tesseract with the dan+eng language data on the OCR worker).
         result["ocr_incomplete"] = True
         result["note"] = (
-            f"{ocr_skipped} side(r) uden tekstlag kunne ikke OCR-screenes "
-            "(Tesseract mangler eller fejlede). Screeningen er ufuldstændig — "
-            "gennemgå dokumentet manuelt."
+            f"{ocr_skipped} side(r) med billeder eller uden tekstlag kunne ikke "
+            "OCR-screenes (Tesseract mangler eller fejlede). Screeningen er derfor "
+            "ufuldstændig, så gennemgå dokumentet manuelt."
         )
     return result
 

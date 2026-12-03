@@ -4,7 +4,8 @@ Two layers, split so the tricky part is testable on its own:
 
 * ``extract_pages`` — pull *words with positions* out of a PDF: its own text
   layer where present, Tesseract OCR (Danish + English) for scanned / image
-  pages. Each word's box is normalised to the page size (0..1, top-left
+  pages, and for the images on a page that has text (a scan or screenshot
+  pasted into a Word document). Each word's box is normalised to the page size (0..1, top-left
   origin) so it's independent of render scale / DPI. Needs PyMuPDF (+ Tesseract
   for scanned pages).
 
@@ -30,8 +31,9 @@ typed in as a word rule.
 
 OCR of scanned pages needs the Tesseract binary on the worker with the Danish
 (``dan``) and English (``eng``) language data. Point at it with ``TESSERACT_PATH``
-or have ``tesseract`` on PATH; if it's missing, scanned pages are skipped (with
-a logged warning) while text-layer pages are still screened.
+or have ``tesseract`` on PATH; if it's missing, scanned pages and images are
+skipped (with a logged warning and the screening flagged incomplete) while the
+text layer is still screened.
 """
 from __future__ import annotations
 
@@ -39,13 +41,37 @@ import os
 import re
 
 # Pages with at least this many characters of embedded text are treated as
-# "has a text layer" and not sent through OCR.
+# "has a text layer": the page itself is not sent through OCR, only the images
+# on it (see below).
 _MIN_TEXT_CHARS = 20
 # Render scanned pages at this DPI before OCR (legibility vs. speed).
 _OCR_DPI = 450
 # Screenshots/forms embedded as images are better treated as one text block than
 # with Tesseract's default fully automatic page segmentation.
 _OCR_CONFIG = "--psm 6"
+
+# IMAGES ON A PAGE THAT ALSO HAS TEXT
+# The text layer holds what was typed, not what is written IN a picture on the
+# same page: a scanned letter, a screenshot or a photographed ID pasted into a
+# Word document. Until 2026-12-03 such a page counted as "has a text layer" and
+# the picture was never read, so a CPR number in it was missed. Each image is now
+# read with OCR on its own (only its own area, so a logo costs little).
+#
+# Smaller than this (points, 72 per inch) an image is a bullet, a line or an
+# icon, not something a CPR number fits in.
+_MIN_IMAGE_W = 30
+_MIN_IMAGE_H = 8
+# An image whose area is at least this much covered by words in the text layer
+# has been read already: a searchable scan (the scanner's own OCR lies over it)
+# or a letterhead behind the letter. A stamp or a page number over a scan covers
+# far less, so that scan is still read.
+_IMAGE_TEXT_COVER = 0.05
+# More images than this on one page (a scan cut into strips or tiles) are read
+# as one area around them all instead of one Tesseract run each.
+_MAX_IMAGE_REGIONS = 12
+# A word OCR finds where the text layer already has one (text drawn on top of
+# the image) is the same word, so it is not counted twice.
+_SAME_WORD_OVERLAP = 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -60,10 +86,11 @@ def extract_pages(pdf_path: str, *, ocr_lang: str = "dan+eng", log=None) -> tupl
     "box": (x0, y0, x1, y1)}`` with the box normalised to the page (0..1,
     top-left origin), in reading order.
 
-    ``ocr_skipped`` counts pages that had **no text layer and could not be
-    OCR'd** (Tesseract missing or it errored). Those pages went unscreened, so
-    the caller must flag the screening as incomplete rather than report a clean
-    result — otherwise PII in a scanned/image page is silently missed.
+    ``ocr_skipped`` counts pages where something that needed OCR **could not be
+    OCR'd** (Tesseract missing or it errored): a page with no text layer, or an
+    image on a page that has one. Those went unscreened, so the caller must flag
+    the screening as incomplete rather than report a clean result — otherwise
+    PII in a scanned page or a pasted picture is silently missed.
     """
     log = log or (lambda *_: None)
     import fitz  # PyMuPDF — lazy import
@@ -82,7 +109,11 @@ def extract_pages(pdf_path: str, *, ocr_lang: str = "dan+eng", log=None) -> tupl
                 for w in raw if (w[4] or "").strip()
             ]
             if char_count >= _MIN_TEXT_CHARS:
-                pages.append(text_words)
+                found, used, failed = _ocr_images(ocr, page, text_words, ocr_lang, log)
+                ocr_used = ocr_used or used
+                if failed:
+                    ocr_skipped += 1  # an image on this page went UNscreened
+                pages.append(text_words + found)
                 continue
             # Little/no text layer → the page needs OCR to be screened.
             if ocr is None:
@@ -108,12 +139,22 @@ def _norm_box(x0, y0, x1, y1, pw, ph):
     )
 
 
-def _ocr_words(ocr, page, ocr_lang):
+def _ocr_words(ocr, page, ocr_lang, clip=None):
+    """The words Tesseract reads on the whole page, or only inside ``clip``
+    (x0, y0, x1, y1 in page points). The boxes are normalised to the whole page
+    either way, so a word found in an image lands where it is on the page."""
     from PIL import Image  # lazy
-    pix = page.get_pixmap(dpi=_OCR_DPI, alpha=False)
+    pw, ph = page.rect.width, page.rect.height
+    if clip is None:
+        x0, y0, x1, y1 = 0.0, 0.0, pw, ph
+        pix = page.get_pixmap(dpi=_OCR_DPI, alpha=False)
+    else:
+        x0, y0, x1, y1 = clip
+        pix = page.get_pixmap(dpi=_OCR_DPI, alpha=False, clip=clip)
     img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
     data = ocr.image_to_data(img, lang=ocr_lang, output_type=ocr.Output.DICT, config=_OCR_CONFIG)
-    iw, ih = pix.width or 1, pix.height or 1
+    sx = (x1 - x0) / (pix.width or 1)    # points per pixel
+    sy = (y1 - y0) / (pix.height or 1)
     words = []
     for i in range(len(data["text"])):
         text = (data["text"][i] or "").strip()
@@ -121,8 +162,111 @@ def _ocr_words(ocr, page, ocr_lang):
             continue
         left, top = data["left"][i], data["top"][i]
         width, height = data["width"][i], data["height"][i]
-        words.append({"text": text, "box": _norm_box(left, top, left + width, top + height, iw, ih)})
+        words.append({"text": text, "box": _norm_box(
+            x0 + left * sx, y0 + top * sy,
+            x0 + (left + width) * sx, y0 + (top + height) * sy, pw, ph)})
     return words
+
+
+def _ocr_images(ocr, page, text_words, ocr_lang, log):
+    """OCR of the images on a page that has a text layer.
+
+    Returns ``(words, used, failed)``: the words found in the images that the
+    text layer doesn't already have, whether Tesseract ran, and whether an image
+    that should have been read could not be (Tesseract missing or it errored).
+    """
+    pw, ph = page.rect.width, page.rect.height
+    try:
+        regions = _image_regions(_image_boxes(page), text_words, pw, ph)
+    except Exception as exc:  # pylint: disable=broad-except
+        # Without the list we can't tell whether a picture holds a CPR number.
+        log(f"Billederne på en side kunne ikke findes: {exc!r}")
+        return [], False, True
+    if not regions:
+        return [], False, False
+    if ocr is None:
+        return [], False, True
+    found, used, failed = [], False, False
+    for region in regions:
+        try:
+            found.extend(_ocr_words(ocr, page, ocr_lang, clip=region))
+            used = True
+        except Exception as exc:  # pylint: disable=broad-except
+            log(f"OCR af et billede fejlede: {exc!r}")
+            failed = True
+    return _not_in_text_layer(found, text_words), used, failed
+
+
+def _image_boxes(page) -> list[tuple]:
+    """Where images are drawn on the page (x0, y0, x1, y1 in points), cut to
+    the page. One box per placement: a logo on every page is on every page."""
+    pw, ph = page.rect.width, page.rect.height
+    boxes = []
+    for info in page.get_image_info():
+        x0, y0, x1, y1 = info.get("bbox") or (0, 0, 0, 0)
+        x0, y0, x1, y1 = max(x0, 0.0), max(y0, 0.0), min(x1, pw), min(y1, ph)
+        if x1 > x0 and y1 > y0:
+            boxes.append((x0, y0, x1, y1))
+    return boxes
+
+
+def _image_regions(boxes, text_words, pw, ph) -> list[tuple]:
+    """The image boxes worth reading with OCR (see _MIN_IMAGE_W and friends).
+
+    Pure, so it can be tested without PyMuPDF: ``boxes`` are in page points,
+    ``text_words`` are the page's text layer with normalised boxes.
+    """
+    keep = []
+    for box in dict.fromkeys(boxes):              # the same placement once
+        x0, y0, x1, y1 = box
+        if x1 - x0 < _MIN_IMAGE_W or y1 - y0 < _MIN_IMAGE_H:
+            continue
+        if pw <= 0 or ph <= 0:
+            continue
+        if _text_cover((x0 / pw, y0 / ph, x1 / pw, y1 / ph), text_words) >= _IMAGE_TEXT_COVER:
+            continue
+        keep.append(box)
+    # An image lying inside another one that is read anyway is read with it.
+    keep = [b for b in keep
+            if not any(o != b and _inside(b, o) for o in keep)]
+    if len(keep) > _MAX_IMAGE_REGIONS:
+        keep = [(min(b[0] for b in keep), min(b[1] for b in keep),
+                 max(b[2] for b in keep), max(b[3] for b in keep))]
+    return keep
+
+
+def _inside(inner, outer) -> bool:
+    return (inner[0] >= outer[0] and inner[1] >= outer[1]
+            and inner[2] <= outer[2] and inner[3] <= outer[3])
+
+
+def _overlap(a, b) -> float:
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    return w * h if w > 0 and h > 0 else 0.0
+
+
+def _area(box) -> float:
+    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+
+
+def _text_cover(region, words) -> float:
+    """How much of ``region`` (normalised) the text layer's words cover, 0..1."""
+    area = _area(region)
+    if area <= 0:
+        return 1.0
+    return min(1.0, sum(_overlap(w["box"], region) for w in words) / area)
+
+
+def _not_in_text_layer(ocr_words, text_words) -> list[dict]:
+    """The OCR'd words the text layer doesn't already have at the same spot."""
+    out = []
+    for w in ocr_words:
+        a = _area(w["box"])
+        if a > 0 and any(_overlap(w["box"], t["box"]) >= _SAME_WORD_OVERLAP * a for t in text_words):
+            continue
+        out.append(w)
+    return out
 
 
 def _load_tesseract(log):
